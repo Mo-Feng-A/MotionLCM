@@ -95,7 +95,7 @@ def sha256_file(path: Path) -> str:
     return digest.hexdigest()
 
 
-def config_for(model_name: str):
+def config_for(model_name: str, output_dir: Path):
     cfg = OmegaConf.load(Path("configs") / f"{model_name}.yaml")
     cfg.model = get_module_config(cfg.model, cfg.model.target, "configs")
     cfg.TEST.SPLIT = "val"
@@ -104,11 +104,12 @@ def config_for(model_name: str):
     cfg.TEST.PERSISTENT_WORKERS = False
     cfg.TEST.DO_MM_TEST = False  # Use the frozen lite implementation.
     cfg.optimize = False
+    cfg.output_dir = str(output_dir.resolve())  # The upstream test entrypoint supplies this interpolation.
     return cfg
 
 
-def load_model(model_name: str, device: torch.device):
-    cfg = config_for(model_name)
+def load_model(model_name: str, device: torch.device, output_dir: Path):
+    cfg = config_for(model_name, output_dir)
     state = torch.load(cfg.TEST.CHECKPOINTS, map_location="cpu")["state_dict"]
     key = "denoiser.time_embedding.cond_proj.weight"
     if key in state:
@@ -249,7 +250,7 @@ def run_one(model, run: Run, records, mm_records, device, dest: Path, deadline: 
     return result
 
 
-def self_check(records, device: torch.device) -> dict:
+def self_check(records, device: torch.device, output_dir: Path) -> dict:
     started = time.perf_counter()
     batch = next(iter_batches(records[:BATCH], BATCH))
     load_seconds = 0.0
@@ -257,7 +258,7 @@ def self_check(records, device: torch.device) -> dict:
     student = None
     for name in (STUDENT, VAE_CONFIG, TEACHER):
         start_load = time.perf_counter()
-        model = load_model(name, device)
+        model = load_model(name, device, output_dir)
         load_seconds += time.perf_counter() - start_load
         for run in RUNS:
             if run.model != name or run.seed == 4321:
@@ -316,7 +317,7 @@ def generate(records, device, dest: Path) -> None:
     outputs = []
     for model_name in (STUDENT, VAE_CONFIG, TEACHER):
         check_deadline(deadline)
-        model = load_model(model_name, device)
+        model = load_model(model_name, device, dest)
         if model_name == VAE_CONFIG:
             truth = []
             for batch in iter_batches(records, BATCH):
@@ -373,7 +374,7 @@ def collect_statistics(dest: Path) -> None:
 def record_config(dest: Path) -> None:
     weights = {}
     for name in (STUDENT, TEACHER, VAE_CONFIG):
-        cfg = config_for(name)
+        cfg = config_for(name, dest)
         path = Path(cfg.TEST.CHECKPOINTS)
         weights[name] = {"path": str(path), "sha256": sha256_file(path)}
         OmegaConf.save(cfg, dest / f"{name}.yaml")
@@ -407,8 +408,8 @@ def main() -> None:
     set_seed(PRIMARY)
     if args.phase == "self-check":
         record_config(dest)
-        records = load_records(config_for(STUDENT))
-        result = self_check(records, device)
+        records = load_records(config_for(STUDENT, dest))
+        result = self_check(records, device, dest)
         write_json(dest / "self-check.json", result)
         if not result["passed"]:
             raise RuntimeError("G0a self-check or throughput gate failed; see self-check.json.")
@@ -420,7 +421,7 @@ def main() -> None:
         raise RuntimeError("A passing self-check of this exact implementation and GATE is required.")
     if (dest / "generation.json").exists() or any(dest.glob("*.npz")):
         raise RuntimeError("Generation artifacts already exist in this directory.")
-    records = load_records(config_for(STUDENT))
+    records = load_records(config_for(STUDENT, dest))
     generate(records, device, dest)
 
 
