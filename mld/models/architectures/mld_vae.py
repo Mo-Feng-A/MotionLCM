@@ -89,6 +89,11 @@ class MldVae(nn.Module):
         return feats_rst, z, dist
 
     def encode(self, features: torch.Tensor, mask: torch.Tensor) -> tuple[torch.Tensor, Distribution]:
+        dist = self.posterior(features, mask)
+        # [latent_dim[0], batch_size, latent_dim] -> [batch_size, latent_dim[0], latent_dim[1]]
+        return dist.rsample().permute(1, 0, 2), dist
+
+    def posterior(self, features: torch.Tensor, mask: torch.Tensor) -> Distribution:
         bs, nframes, nfeats = features.shape
         x = self.skel_embedding(features)
         x = x.permute(1, 0, 2)
@@ -105,11 +110,7 @@ class MldVae(nn.Module):
         logvar = dist[self.latent_size:, ...]
 
         std = logvar.exp().pow(0.5)
-        dist = torch.distributions.Normal(mu, std)
-        latent = dist.rsample()
-        # [latent_dim[0], batch_size, latent_dim] -> [batch_size, latent_dim[0], latent_dim[1]]
-        latent = latent.permute(1, 0, 2)
-        return latent, dist
+        return torch.distributions.Normal(mu, std)
 
     def decode(self, z: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
         # [batch_size, latent_dim[0], latent_dim[1]] -> [latent_dim[0], batch_size, latent_dim[1]]
