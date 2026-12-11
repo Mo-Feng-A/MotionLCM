@@ -312,6 +312,7 @@ def _run_worker(output, deadline):
         result["data_protocol"] = {"split": "train", "validation_split": "val", "workers": 0,
                                    "persistent_workers": False, "batch_size": 128, "shuffle": True,
                                    "precision": "float32", "seed": SEED,
+                                   "caption_encoding": "UTF-8 (Python UTF-8 mode)",
                                    "stream": "reset before calibration in every arm, then continue into updates"}
         _save(output, result)
         _check_budget(deadline)
@@ -346,6 +347,8 @@ def _run_worker(output, deadline):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", required=True, type=Path)
+    parser.add_argument("--prior-startup", type=Path,
+                        help="Charge a preserved failed loader startup to the same G0 budget")
     parser.add_argument("--worker-deadline", type=float, help=argparse.SUPPRESS)
     args = parser.parse_args()
     output = args.output.resolve()
@@ -356,19 +359,29 @@ def main():
     if any((output / name).exists() for name in ("result.json", "observations.jsonl", "training-config.yaml")):
         parser.error("Use a fresh output directory to preserve previous timing evidence.")
     started = time.monotonic()
-    deadline = started + BUDGET_SECONDS
+    previous_seconds = 0.0
+    if args.prior_startup is not None:
+        previous = json.loads(args.prior_startup.read_text(encoding="utf-8"))
+        if (previous["status"] != "blocked" or previous["gate_commit"] != GATE_COMMIT or previous["arms"]):
+            parser.error("The prior startup must be a blocked attempt before calibration or timed updates.")
+        previous_seconds = float(previous["elapsed_wall_seconds"])
+        if not 0 <= previous_seconds < BUDGET_SECONDS:
+            parser.error("The prior startup exhausted the G0 budget.")
+    deadline = started + BUDGET_SECONDS - previous_seconds
     commit = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
     result = {"status": "running", "phase": "start", "gate_commit": GATE_COMMIT, "code_commit": commit,
               "x1_trigger_commit": X1_TRIGGER_COMMIT, "arms": {}, "budget_seconds": BUDGET_SECONDS,
               "calibration_batches_per_arm": CALIBRATION_BATCHES, "timed_steps_per_arm": TIMED_STEPS,
               "peak_limit_bytes": PEAK_LIMIT_BYTES, "train_array_min_bytes": TRAIN_ARRAY_MIN_BYTES,
               "outputs": "disposable benchmark; no model, optimizer, or EMA checkpoint is written"}
+    if args.prior_startup is not None:
+        result["prior_startup"] = {"result": str(args.prior_startup.resolve()), "charged_seconds": previous_seconds}
     _save(output, result)
     command = [sys.executable, "-u", "-m", "k1_timing", "--output", str(output),
                "--worker-deadline", str(deadline)]
     try:
         completed = subprocess.run(command, timeout=max(0.0, deadline - time.monotonic()),
-                                   env={**os.environ, "TOKENIZERS_PARALLELISM": "false"})
+                                   env={**os.environ, "TOKENIZERS_PARALLELISM": "false", "PYTHONUTF8": "1"})
         result = json.loads((output / "result.json").read_text(encoding="utf-8"))
         if result["status"] in {"blocked", "complete"}:
             return completed.returncode
@@ -376,7 +389,7 @@ def main():
     except BaseException as error:
         result = json.loads((output / "result.json").read_text(encoding="utf-8"))
         result.update(status="blocked", failure_type=type(error).__name__, failure_traceback=traceback.format_exc(),
-                      elapsed_wall_seconds=time.monotonic() - started,
+                      elapsed_wall_seconds=previous_seconds + time.monotonic() - started,
                       stopped_reason=("The supervisor enforced the 30-minute wall limit including setup and calibration."
                                       if isinstance(error, subprocess.TimeoutExpired) else str(error)))
         _save(output, result)
