@@ -95,10 +95,10 @@ def sha256_file(path: Path) -> str:
     return digest.hexdigest()
 
 
-def config_for(model_name: str, output_dir: Path):
+def config_for(model_name: str, output_dir: Path, *, split: str = "val"):
     cfg = OmegaConf.load(Path("configs") / f"{model_name}.yaml")
     cfg.model = get_module_config(cfg.model, cfg.model.target, "configs")
-    cfg.TEST.SPLIT = "val"
+    cfg.TEST.SPLIT = split
     cfg.TEST.REPLICATION_TIMES = 1
     cfg.TEST.NUM_WORKERS = 0
     cfg.TEST.PERSISTENT_WORKERS = False
@@ -108,8 +108,8 @@ def config_for(model_name: str, output_dir: Path):
     return cfg
 
 
-def load_model(model_name: str, device: torch.device, output_dir: Path):
-    cfg = config_for(model_name, output_dir)
+def load_model(model_name: str, device: torch.device, output_dir: Path, *, split: str = "val"):
+    cfg = config_for(model_name, output_dir, split=split)
     state = torch.load(cfg.TEST.CHECKPOINTS, map_location="cpu")["state_dict"]
     key = "denoiser.time_embedding.cond_proj.weight"
     if key in state:

@@ -35,12 +35,15 @@ def _first_full_caption(path: Path) -> tuple[str, list[str]] | None:
     return None
 
 
-def load_records(cfg: DictConfig) -> list[Record]:
-    """Read the first full caption and frame-zero crop for each qualifying val ID."""
+def load_records(cfg: DictConfig, *, split: str = "val") -> list[Record]:
+    """Read the first full caption and frame-zero crop for each qualifying split ID."""
+    if split not in ("val", "test"):
+        raise ValueError(f"Fixed evaluation records do not support split {split!r}.")
     root = Path(cfg.DATASET.HUMANML3D.ROOT)
-    ids = sorted(line.strip() for line in (root / "val.txt").read_text().splitlines() if line.strip())
+    split_file = root / f"{split}.txt"
+    ids = sorted(line.strip() for line in split_file.read_text(encoding="utf-8").splitlines() if line.strip())
     if len(ids) != len(set(ids)):
-        raise ValueError("Duplicate action IDs in the HumanML3D validation split.")
+        raise ValueError(f"Duplicate action IDs in the HumanML3D {split} split.")
 
     mean, std = get_mean_std("train", cfg, "humanml3d")
     vectorizer = get_WordVectorizer(cfg, "humanml3d")
