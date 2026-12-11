@@ -19,6 +19,9 @@ from k1_timing import (
 
 
 GATE_COMMIT = "b210198"
+F0_CONFIRM_GATE_COMMIT = "fc2aeed5cd6d5192ba27c63a3fc4a85ee45d60d0"
+F0_CONFIRM_SEEDS = (4321, 2026)
+F0_CONFIRM_SECONDS = 90 * 60
 TRAIN_STEPS = 4511
 ARM_SECONDS = 3600
 TOTAL_SECONDS = len(ARMS) * ARM_SECONDS
@@ -51,6 +54,8 @@ def _save_result(output, result):
 def _check_deadline(result):
     now = time.monotonic()
     if now >= result["global_deadline_monotonic"]:
+        if result["gate_commit"] == F0_CONFIRM_GATE_COMMIT:
+            raise GateStop("F0 confirmation reached the shared 90-minute training limit.")
         raise GateStop("K1 G1 reached the registered four-hour wall limit.")
     arm_deadline = result.get("arm_deadline_monotonic")
     if arm_deadline is not None and now >= arm_deadline:
@@ -106,8 +111,8 @@ def _checkpoint(arm_dir, online, ema, state, result):
     temporary = path.with_suffix(".tmp")
     metadata = {
         "arm": state["arm"], "step": step, "updates_completed": step,
-        "training_samples_seen": state["training_samples_seen"], "seed": SEED,
-        "gate_commit": GATE_COMMIT, "code_commit": result["code_commit"],
+        "training_samples_seen": state["training_samples_seen"], "seed": result["data_protocol"]["seed"],
+        "gate_commit": result["gate_commit"], "code_commit": result["code_commit"],
         "base_sha256": result["assets"]["student_and_ema"]["sha256"],
         "teacher_sha256": result["assets"]["frozen_teacher"]["sha256"],
         "kinematic_scale": state["kinematic_scale"], "evaluation_weights": EVALUATION_WEIGHTS,
@@ -137,7 +142,9 @@ def _train_arm(cfg, teacher, origin, loader, device, arm, result, output, journa
              "training_samples_seen": 0, "calibration_batches_completed": 0,
              "checkpoints": [], "final_checkpoint": None, "started_monotonic": started}
     result["arms"][arm] = state
-    result.update(phase=f"{arm}:setup", active_arm=arm, arm_deadline_monotonic=started + ARM_SECONDS)
+    arm_budget = result["arm_budget_seconds"]
+    result.update(phase=f"{arm}:setup", active_arm=arm,
+                  arm_deadline_monotonic=started + arm_budget if arm_budget is not None else None)
     _save_result(output, result)
     arm_dir = output / arm
     arm_dir.mkdir()
@@ -158,7 +165,7 @@ def _train_arm(cfg, teacher, origin, loader, device, arm, result, output, journa
                              num_warmup_steps=cfg.TRAIN.lr_warmup_steps, num_training_steps=TRAIN_STEPS)
     objective.prepare_unconditional(cfg.TRAIN.BATCH_SIZE)
 
-    set_seed(SEED)
+    set_seed(result["data_protocol"]["seed"])
     stream = _epoch_stream(loader)
     state["status"] = "calibrating"
     result["phase"] = f"{arm}:calibration"
@@ -227,14 +234,16 @@ def _worker(output):
                          "cuda": torch.version.cuda, "free_bytes_before_load": free, "total_bytes": total,
                          "float32_matmul_precision": torch.get_float32_matmul_precision()}
         training, teacher_cfg, paths, result["assets"] = _configured_models(output)
+        seed = result["training_seed"]
+        training.SEED_VALUE = seed
         training.TRAIN.max_train_steps = TRAIN_STEPS
         result["phase"] = "loader_and_teacher_setup"
         protocol = {"split": "train", "validation_split": "val", "workers": 0, "persistent_workers": False,
-                    "batch_size": 128, "shuffle": True, "seed": SEED, "caption_encoding": "UTF-8",
+                    "batch_size": 128, "shuffle": True, "seed": seed, "caption_encoding": "UTF-8",
                     "precision": "float32", "stream": "Reset at each arm. The first 50 batches calibrate without updates."}
         result["data_protocol"] = protocol
         _save_result(output, result)
-        set_seed(SEED)
+        set_seed(seed)
         loader, teacher, origin = _load_models_and_data(training, teacher_cfg, paths, device, protocol)
         OmegaConf.save(training, output / "training-config.yaml")
         OmegaConf.save(teacher_cfg, output / "teacher-config.yaml")
@@ -242,7 +251,7 @@ def _worker(output):
         _check_deadline(result)
         _save_result(output, result)
         with (output / "observations.jsonl").open("x", encoding="utf-8") as journal:
-            for arm in ARMS:
+            for arm in result["registered_arms"]:
                 _check_deadline(result)
                 _train_arm(training, teacher, origin, loader, device, arm, result, output, journal)
                 gc.collect()
@@ -295,22 +304,29 @@ def _recover_partial_counts(output, result):
                              peak_memory_allocated_bytes=row["peak_memory_allocated_bytes"])
 
 
-def _run_supervisor(output):
+def _run_supervisor(output, seed=SEED, *, confirmation_deadline=None):
     if output.exists() and any(output.iterdir()):
         raise ValueError("Choose a fresh output directory to preserve earlier training evidence.")
     output.mkdir(parents=True, exist_ok=True)
     started = time.monotonic()
-    result = {"status": "running", "phase": "startup", "arms": {}, "gate_commit": GATE_COMMIT,
+    confirmation = confirmation_deadline is not None
+    deadline = confirmation_deadline if confirmation else started + TOTAL_SECONDS
+    result = {"status": "running", "phase": "startup", "arms": {},
+              "gate_commit": F0_CONFIRM_GATE_COMMIT if confirmation else GATE_COMMIT,
+              "training_seed": seed, "registered_arms": ("F0",) if confirmation else ARMS,
               "code_commit": subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip(),
-              "started_monotonic": started, "global_deadline_monotonic": started + TOTAL_SECONDS,
+              "started_monotonic": started, "global_deadline_monotonic": deadline,
               "arm_deadline_monotonic": None, "active_arm": None,
-              "global_budget_seconds": TOTAL_SECONDS, "arm_budget_seconds": ARM_SECONDS,
+              "global_budget_seconds": F0_CONFIRM_SECONDS if confirmation else TOTAL_SECONDS,
+              "remaining_budget_at_start_seconds": deadline - started,
+              "arm_budget_seconds": None if confirmation else ARM_SECONDS,
               "budget_scope": "Wall time. Per arm includes setup, calibration, updates and checkpoint writes.",
               "steps_per_arm": TRAIN_STEPS, "calibration_batches_per_arm": CALIBRATION_BATCHES,
               "checkpoint_steps": CHECKPOINT_STEPS, "evaluation_weights": EVALUATION_WEIGHTS}
     _save_result(output, result)
     process = None
     try:
+        _check_deadline(result)
         process = subprocess.Popen([sys.executable, "-u", "-m", "k1_g1_train", "--output", str(output), "--worker"],
                                    env={**os.environ, "PYTHONUTF8": "1", "TOKENIZERS_PARALLELISM": "false"})
         while process.poll() is None:
@@ -336,13 +352,47 @@ def _run_supervisor(output):
         return 1
 
 
+def _run_f0_confirmation(output):
+    output.mkdir(parents=True, exist_ok=True)
+    if any(output.iterdir()):
+        raise ValueError("Choose a fresh output directory for F0 confirmation.")
+    started = time.monotonic()
+    deadline = started + F0_CONFIRM_SECONDS
+    result = {"status": "running", "gate_commit": F0_CONFIRM_GATE_COMMIT, "budget_seconds": F0_CONFIRM_SECONDS,
+              "training_seeds": F0_CONFIRM_SEEDS, "runs": {}}
+    _save_result(output, result)
+    for seed in F0_CONFIRM_SEEDS:
+        run_dir = output / f"train-{seed}"
+        print(f"F0 training seed {seed}", flush=True)
+        exit_code = _run_supervisor(run_dir, seed, confirmation_deadline=deadline)
+        manifest = json.loads((run_dir / "result.json").read_text(encoding="utf-8"))
+        result["runs"][str(seed)] = {"exit_code": exit_code, "status": manifest["status"],
+                                    "manifest": str(run_dir / "result.json")}
+        result["elapsed_seconds"] = time.monotonic() - started
+        if exit_code != 0 or result["elapsed_seconds"] >= F0_CONFIRM_SECONDS:
+            result["status"] = "blocked"
+            result["stopped_reason"] = manifest.get("stopped_reason", "F0 confirmation reached the shared 90-minute training limit.")
+            _save_result(output, result)
+            return 1
+        _save_result(output, result)
+    result["status"] = "complete"
+    _save_result(output, result)
+    return 0
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, required=True)
-    parser.add_argument("--worker", action="store_true", help=argparse.SUPPRESS)
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--worker", action="store_true", help=argparse.SUPPRESS)
+    mode.add_argument("--f0-confirm", action="store_true", help="Run only the two registered F0 confirmation seeds.")
     args = parser.parse_args()
     output = args.output.resolve()
-    return _worker(output) if args.worker else _run_supervisor(output)
+    if args.worker:
+        return _worker(output)
+    if args.f0_confirm:
+        return _run_f0_confirmation(output)
+    return _run_supervisor(output)
 
 
 if __name__ == "__main__":
