@@ -27,6 +27,7 @@ from x1_sampling import (
 
 
 FIRST_DELIVERY = "97a89f0a11c332d92c411c55b23ba398450366f7"
+REFERENCE_GATE = "f6e35be"
 SECONDARY = 4321
 S4 = Run("S4", STUDENT, PRIMARY, ORIGINAL, 13.5, mm=True)
 BUDGET_SECONDS = 2 * 60 * 60
@@ -123,6 +124,8 @@ def remaining_deadline(dest, *, for_statistics=False):
     measured = read_json(dest / "first-generation.json")["elapsed_sec"] + first["stats_elapsed_sec"]
     if for_statistics:
         measured += read_json(dest / "remaining-generation.json")["elapsed_sec"]
+        if (dest / "reference-rebuild.json").is_file():
+            measured += read_json(dest / "reference-rebuild.json")["elapsed_sec"]
     return time.monotonic() + BUDGET_SECONDS - measured
 
 
@@ -342,10 +345,16 @@ def analyze_remaining(base_dir, dest):
     from x1_robustness import robustness_report
 
     started = time.monotonic()
+    analysis_commit = revision()
     deadline = remaining_deadline(dest, for_statistics=True)
     generated = read_json(dest / "remaining-generation.json")
-    if generated["implementation_commit"] != revision():
-        raise ValueError("Current code is not the code used for remaining generation.")
+    configured = read_json(dest / "remaining-config.json")
+    rebuilt = read_json(dest / "reference-rebuild.json")
+    if generated["implementation_commit"] != configured["implementation_commit"]:
+        raise ValueError("Generation and its frozen configuration identify different commits.")
+    if (not rebuilt["passed"] or rebuilt["authorization_commit"] != REFERENCE_GATE
+            or rebuilt["generation_commit"] != generated["implementation_commit"]):
+        raise ValueError("Certified reference caches are required by the updated GATE.")
     first_measurement = read_json(dest / "first-generation.json")
     first_cache = validated_file(dest / "first.npz", first_measurement["cache"])
     name_to_path = {(row["id"], row["seed"]): validated_file(Path(row["cache"]["path"]), row["cache"])
@@ -357,10 +366,22 @@ def analyze_remaining(base_dir, dest):
     truth = cache_with_hf(gt_cache, gt_joints)
     data = {key: base_dir / filename for key, filename in REUSED.items()}
     data["S4", PRIMARY] = cache_with_hf(s4_cache, s4_joints)
+    diagnostic_caches = {}
+    for name, seed in (("A1", None), ("T50", PRIMARY)):
+        evidence = rebuilt["checks"][name]["cache"]
+        diagnostic_caches[name] = validated_file(Path(evidence["path"]), evidence)
+        data[name, seed] = cache_with_hf(data[name, seed], diagnostic_caches[name])
     data[FIRST.id, PRIMARY] = first_cache
     data.update(name_to_path)
     comparisons = [(key, ("S4", key[1])) for key in data if key[0] != "S4" and key[1] is not None]
     stats = summarize_x1(truth["ids"], truth, data, comparisons, deadline_monotonic=deadline)
+    updates = {(FIRST.id, PRIMARY): len(ORIGINAL)}
+    for arm in ARMS:
+        updates[arm.key] = arm.steps + (len(ORIGINAL) if arm.group == "E" else 0)
+    for row in stats["rows"]:
+        key = row["config_id"], row["seed"]
+        if key in updates:
+            row["effective_updates"] = updates[key]
     eligible = [(FIRST.id, PRIMARY), ("P-A1", PRIMARY), ("P-B1", PRIMARY), *(
         arm.key for arm in ARMS if arm.group != "A" and arm.seed == PRIMARY
     )]
@@ -368,12 +389,14 @@ def analyze_remaining(base_dir, dest):
     i4 = evaluate_i4(truth["ids"], gt_cache, s4_cache,
                      {arm.id: name_to_path[arm.key] for arm in POST_ARMS}, deadline_monotonic=deadline)
     robustness = robustness_report({
-        "GT": gt_joints, "A1": None, "T50": None, "S4": s4_joints, "B-4-w7.5": first_cache,
+        "GT": gt_joints, **diagnostic_caches, "S4": s4_joints, "B-4-w7.5": first_cache,
     })
     if time.monotonic() >= deadline:
         raise TimeoutError("X1 exhausted the 2-hour budget during statistics.")
     write_json(dest / "result.json", {
-        "gate_commit": GATE_COMMIT, "implementation_commit": revision(),
+        "gate_commit": GATE_COMMIT, "implementation_commit": analysis_commit,
+        "reference_gate_commit": REFERENCE_GATE,
+        "generation_implementation_commit": generated["implementation_commit"],
         "first_delivery_commit": FIRST_DELIVERY, "stats_elapsed_sec": time.monotonic() - started,
         "statistics": stats, "shortlist": shortlist, "i4": i4, "robustness": robustness,
         "k1": read_json(dest / "first-result.json")["statistics"]["k1"],
