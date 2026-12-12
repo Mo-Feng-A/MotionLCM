@@ -104,7 +104,7 @@ def flatten(d, prefix=""):
     return result
 
 
-def check_config(root, out, cfg, epoch_steps=None):
+def check_config(root, out, cfg, epoch_steps=None, *, windows=False):
     baseline = read_config(root)
     effective = epoch_steps is not None
     if effective:
@@ -121,7 +121,11 @@ def check_config(root, out, cfg, epoch_steps=None):
     changed = [k for k in table if ref[k] != active[k]]
     prefix = "effective" if effective else "config"
     write_json(out / f"{prefix}_comparison.json", {"differences": changed, "fields": table})
-    require(changed == ["FOLDER", "VAL.SPLIT"] and cfg.VAL.SPLIT == "val", "Non-gate override")
+    if windows:
+        import k3_windows as win
+        win.check_overrides(active, changed)
+    else:
+        require(changed == ["FOLDER", "VAL.SPLIT"] and cfg.VAL.SPLIT == "val", "Non-gate override")
     OmegaConf.save(cfg, out / ("effective_config.yaml" if effective else "training_config.yaml"),
                    resolve=effective)
     return changed
@@ -172,8 +176,8 @@ def host_capacity():
     return {"total_phys": info["MemTotal"], "free_phys": info["MemAvailable"]}
 
 
-def preflight(root, out, archive_hash, cfg):
-    changed = check_config(root, out, cfg)
+def preflight(root, out, archive_hash, cfg, *, windows=False):
+    changed = check_config(root, out, cfg, windows=windows)
     hashes = {k: sha256(k) for k in ASSETS}
     require(hashes == ASSETS, f"Asset SHA256 mismatch: {[k for k in ASSETS if hashes[k] != ASSETS[k]]}")
     data = {name: motion_bytes(name) for name in ("train", "val")}
@@ -205,6 +209,12 @@ def preflight(root, out, archive_hash, cfg):
                        "Upstream get_dataset later constructs a tiny sample set from TEST.SPLIT "
                        "as initialization, without model evaluation on test.",
     }
+    if windows:
+        import k3_windows as win
+        report.update(windows_4070s=True, gate_commit=win.GATE, gate_sha256=win.GATE_SHA256,
+                      windows_harness_sha256=sha256(win.__file__), worker_overrides=win.WORKERS,
+                      spawn_arithmetic="One train and one val whole-motion copy. No spawned workers. "
+                                       "Excludes segments, captions, Python, weights and transient allocations.")
     write_json(out / "preflight.json", report)
     print(json.dumps(report, ensure_ascii=False), flush=True)
     return report
@@ -262,8 +272,10 @@ class Probe:
         require(cfg.TRAIN.checkpointing_steps == cfg.TRAIN.validation_steps == 50*len(train),
                 "Changed upstream validation/save cadence")
         require(cfg.model.scheduler.num_inference_steps == 1, "Changed in-training validation")
-        require(train.num_workers == 8 and val.num_workers == 12 and train.persistent_workers
-                and val.persistent_workers and train.batch_size == 128 and val.batch_size == 32,
+        windows = self.report.get("windows_4070s", False)
+        expected_loaders = (0, 0, False, False) if windows else (8, 12, True, True)
+        require((train.num_workers, val.num_workers, train.persistent_workers, val.persistent_workers)
+                == expected_loaders and train.batch_size == 128 and val.batch_size == 32,
                 "Wrong loader settings")
         for name, loader in (("train", train), ("val", val)):
             expected = self.report["metadata_only"][name]["records"]
@@ -278,7 +290,7 @@ class Probe:
                     "Unexpected non-teacher parameters")
             require(all(t.equal(v, weights[k]) for k, v in original.items()),
                     "Student did not copy all teacher weights")
-        check_config(self.root, self.out, cfg, len(train))
+        check_config(self.root, self.out, cfg, len(train), windows=windows)
         self.runtime = {
             "cuda": t.version.cuda, "gpu": t.cuda.get_device_name(0),
             "seed": cfg.SEED_VALUE, "teacher_initialized": True, "precision": "float32",
@@ -295,6 +307,10 @@ class Probe:
             "train_records": len(train.dataset), "val_records": len(val.dataset),
             "training_validation_split": cfg.VAL.SPLIT,
         }
+        if windows:
+            self.runtime.update(windows_4070s=True, workers=self.report["worker_overrides"],
+                                gate_commit=self.report["gate_commit"], gate_sha256=self.report["gate_sha256"],
+                                host_memory_after_load=host_capacity())
         write_json(self.out / "effective_runtime.json", self.runtime)
         self.val_start = self.sync_time()
 
@@ -424,12 +440,14 @@ def evaluate_step0(root, out):
     write_json(out / "step0_val4.json", result)
 
 
-def supervised(out, archive, started):
+def supervised(out, archive, started, *, windows=False):
     """One-hour cap includes preflight, timing, and the independent step-0 evaluation."""
     import signal
     for action in ("_train", "_evaluate"):
         cmd = [sys.executable, "-X", "utf8", "-u", str(Path(__file__).resolve()), action,
                "--archive", str(archive), "--out", str(out)]
+        if windows:
+            cmd.append("--windows-4070s")
         # The exclusive gpu_wait launcher owns the process group. Its GNU
         # timeout covers imports, preflight and both children. Preserve the
         # scheduler lock descriptors and never detach the allocated workload.
@@ -457,6 +475,15 @@ def supervised(out, archive, started):
     result["upstream"] = UPSTREAM
     result["max_train_hours"] = MAX_TRAIN_HOURS
     result["config_differences"] = ["FOLDER", "VAL.SPLIT"]
+    if windows:
+        import k3_windows as win
+        for prefix in ("config", "effective"):
+            changes = json.loads((out / f"{prefix}_comparison.json").read_text(encoding="utf8"))
+            require(changes["differences"] == win.DIFFERENCES, "Missing loader amendment evidence")
+        result["config_differences"] = win.DIFFERENCES
+        require(result["train_steps"] == 192000 and result["seed"] == 1234
+                and result["step0_val4"]["workers"] == 0 and result["gpu"] == win.DEVICE,
+                "Incorrect 4070S runtime")
     result["verdict"] = "PASS" if (result["wall_seconds"] <= 3600 and result["estimated_total_h"] <= MAX_TRAIN_HOURS
                                     and result["finite_loss"]) else "BLOCKERS"
     write_json(out / "result.json", result)
@@ -464,18 +491,44 @@ def supervised(out, archive, started):
 
 
 def main():
-    import tempfile
     started = time.monotonic()
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=("preflight", "run", "_train", "_evaluate"))
     parser.add_argument("--archive", type=Path, help="Pinned git archive ZIP")
     parser.add_argument("--out", type=Path, required=True, help="A new output directory for each run")
+    parser.add_argument("--windows-4070s", action="store_true", help="Gate 7019c0e, local seed 1234 only")
     args = parser.parse_args()
+    if args.windows_4070s:
+        import k3_windows as win
+        require(sys.platform == "win32", "Windows amendment unavailable on this platform")
+        if args.action == "run":
+            # The Windows watchdog includes preflight, not only the two CUDA children.
+            # Losing the supervisor also closes its kill-on-close Job object.
+            import threading
+            timer = threading.Timer(max(0, 3600 - (time.monotonic() - started)), os._exit, (124,))
+            timer.daemon = True
+            timer.start()
+            try:
+                with win.lease() as admission:
+                    return run(args, started, admission)
+            finally:
+                timer.cancel()
+        if args.action in ("_train", "_evaluate"):
+            win.join()
+    elif os.name == "nt":
+        require(args.action == "preflight", "Windows GPU use requires the explicit --windows-4070s gate")
+    return run(args, started)
+
+
+def run(args, started, admission=None):
+    import tempfile
     out = args.out.resolve()
     out.mkdir(parents=True, exist_ok=True)
     archive = args.archive.resolve() if args.archive else None
     if args.action == "run":
         require(not any(out.iterdir()), "Choose an empty G0 output directory")
+        if admission is not None:
+            write_json(out / "admission.json", admission)
         if archive is None:
             archive = out / "upstream.zip"
             subprocess.run(["git", "archive", "--format=zip", f"--output={archive}", UPSTREAM,
@@ -486,21 +539,27 @@ def main():
         cfg = read_config(root)
         cfg.FOLDER = str(out / "raw")
         cfg.VAL.SPLIT = "val"
+        if args.windows_4070s:
+            import k3_windows as win
+            win.configure(cfg)
         compile(instrument(root), "instrumented.py", "exec")
         if args.action in ("_train", "_evaluate"):
             check = json.loads((out / "preflight.json").read_text(encoding="utf8"))
             require(check["archive_sha256"] == archive_hash and check["harness_sha256"] == sha256(__file__),
                     "Changed code since preflight")
+            if args.windows_4070s:
+                require(check["windows_harness_sha256"] == sha256(win.__file__)
+                        and check["windows_4070s"] and check["gate_commit"] == win.GATE, "Windows harness drift")
             require(not check["windows_commit_insufficient"], "Windows commit below required capacity")
             if args.action == "_train":
                 execute_probe(root, out, cfg, check)
             else:
                 evaluate_step0(root, out)
             return
-        report = preflight(root, out, archive_hash, cfg)
+        report = preflight(root, out, archive_hash, cfg, windows=args.windows_4070s)
         if args.action == "run":
             require(not report["windows_commit_insufficient"], "Windows commit below required capacity")
-            supervised(out, archive, started)
+            supervised(out, archive, started, windows=args.windows_4070s)
 
 
 if __name__ == "__main__":
