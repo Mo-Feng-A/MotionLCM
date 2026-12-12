@@ -3,6 +3,8 @@
 python -X utf8 -u k3_train.py --archive upstream.zip --g0 /path/to/k3-g0-20261213 \
     --out /path/to/k3-20261213/seed-1234 --seed 1234
 
+Only the Windows amendment accepts --windows-4070s --seed 1234 and a
+seed1234-4070s output folder. Add --resume only after verifying a continuation.
 Reusing this exact command after interruption requires a verified continuation.
 A weights-only restart, a fresh budget and another G1 evaluation are forbidden.
 """
@@ -85,13 +87,31 @@ def exclusive_lease(observed=None):
                 "The allocated GPU is not exclusive at startup or does not match the lease")
 
 
-def verified_g0(folder):
+def verified_g0(folder, *, windows=False):
     r, pre = read(folder / "result.json"), read(folder / "preflight.json")
     require(pre["harness_sha256"] == sha256(g0.__file__), "K3 G0 harness hash mismatch")
+    differences = ["FOLDER", "VAL.SPLIT"]
+    if windows:
+        import k3_windows as win
+        differences = win.DIFFERENCES
+        require(sys.platform == "win32" and pre["os"] == "Windows" and pre["windows_4070s"]
+                and pre["windows_harness_sha256"] == sha256(win.__file__)
+                and pre["gate_commit"] == r["gate_commit"] == win.GATE
+                and pre["gate_sha256"] == r["gate_sha256"] == win.GATE_SHA256
+                and r["windows_4070s"] and r["gpu"] == win.DEVICE and r["seed"] == 1234
+                and r["train_steps"] == 192000 and r["batches_per_epoch"] == 192
+                and r["step0_val4"]["workers"] == 0 and r["step0_val4"]["seed"] == 1234
+                and pre["worker_overrides"] == r["workers"] == win.WORKERS
+                and pre["config_differences"] == differences, "Wrong 4070S G0")
+        for phase in ("config", "effective"):
+            record = read(folder / f"{phase}_comparison.json")
+            active = {key: v["configured"] for key, v in record["fields"].items()}
+            changed = [k for k, v in record["fields"].items() if v["configured"] != v["upstream"]]
+            win.check_overrides(active, changed)
     require(r["upstream"] == g0.UPSTREAM and pre["source_tree_sha256"] == g0.TREE_HASH
             and r["verdict"] == "PASS" and r["probe_steps"] == 300 and r["finite_loss"] is True
             and r["max_train_hours"] == HOURS == 36 and r["wall_seconds"] <= 3600 and r["estimated_total_h"] <= HOURS
-            and r["config_differences"] == ["FOLDER", "VAL.SPLIT"]
+            and r["config_differences"] == differences
             and r["step0_val4"]["split"] == "val" and r["step0_val4"]["steps"] == 4
             and pre["assets_sha256"] == g0.ASSETS, "K3 G0 has not passed")
     return r, pre
@@ -132,7 +152,7 @@ def instrument(root):
     return source
 
 
-def check_recipe(root, cfg, folder, epoch_size, seed):
+def check_recipe(root, cfg, folder, epoch_size, seed, *, windows=False):
     ref = g0.read_config(root)
     ref.output_dir = cfg.output_dir
     ref.DATASET.NFEATS, ref.DATASET.NJOINTS = 263, 22
@@ -142,12 +162,17 @@ def check_recipe(root, cfg, folder, epoch_size, seed):
     before, after = [g0.flatten(OmegaConf.to_container(x, resolve=True)) for x in (ref, cfg)]
     require(before.keys() == after.keys(), "Unexpected configuration keys")
     diff = {k: [before[k], after[k]] for k in sorted(before) if before[k] != after[k]}
-    require(set(diff) <= {"FOLDER", "SEED_VALUE", "VAL.SPLIT"} and cfg.SEED_VALUE == seed
-            and cfg.VAL.SPLIT == "val", f"Unexpected overrides {diff}")
+    if windows:
+        import k3_windows as win
+        require(seed == 1234, "Incorrect Windows seed")
+        win.check_overrides(after, diff)
+    else:
+        require(set(diff) <= {"FOLDER", "SEED_VALUE", "VAL.SPLIT"} and cfg.SEED_VALUE == seed
+                and cfg.VAL.SPLIT == "val", f"Unexpected overrides {diff}")
     write_json(folder / "recipe.json", {"differences": diff, "effective": after})
 
 
-def evaluate_g1(root, folder, checkpoint, expected_count):
+def evaluate_g1(root, folder, checkpoint, expected_count, windows=False):
     # Independent upstream evaluation in the same allocator and GPU lease. All
     # Python/NumPy/CPU/CUDA RNG states will be restored by the caller.
     cfg = g0.read_config(root)
@@ -156,6 +181,9 @@ def evaluate_g1(root, folder, checkpoint, expected_count):
     cfg.TEST.SPLIT = "val"
     cfg.TEST.REPLICATION_TIMES = 1
     cfg.TEST.DO_MM_TEST = False
+    if windows:
+        cfg.TEST.NUM_WORKERS = 0
+        cfg.TEST.PERSISTENT_WORKERS = False
     cfg.model.scheduler.num_inference_steps = 4
     sch = cfg.model.scheduler
     require(cfg.SEED_VALUE == 1234 and list(sch.params.timesteps_step_map[4]) == [699, 399, 299, 299]
@@ -167,7 +195,8 @@ def evaluate_g1(root, folder, checkpoint, expected_count):
 
     def checked(model, loader, device):
         require(cfg.TEST.SPLIT == "val" and len(loader.dataset) == expected_count
-                and loader.num_workers == 12 and loader.persistent_workers and loader.batch_size == 32,
+                and loader.num_workers == (0 if windows else 12)
+                and loader.persistent_workers == (not windows) and loader.batch_size == 32,
                 "Unexpected G1 validation set")
         return original(model, loader, device)
 
@@ -210,6 +239,7 @@ def valid_g1(record, entry):
 class Run:
     def __init__(self, root, out, entry, attempt, result, pre):
         self.root, self.out, self.entry = root, out, entry
+        self.windows = entry.get("windows_4070s", False)
         self.attempt, self.g0_result, self.pre = attempt, result, pre
         self.folder = out / f"attempt-{attempt:03d}"
         self.folder.mkdir()
@@ -231,9 +261,10 @@ class Run:
                 and self.period == cfg.TRAIN.checkpointing_steps == len(train) * 50
                 and len(train) == self.g0_result["batches_per_epoch"], "Incorrect schedule")
         for key, loader, nw, bs in (("train", train, 8, 128), ("val", val, 12, 32)):
-            require(loader.num_workers == nw and loader.batch_size == bs and loader.persistent_workers
+            require(loader.num_workers == (0 if self.windows else nw) and loader.batch_size == bs
+                    and loader.persistent_workers == (not self.windows)
                     and len(loader.dataset) == self.pre["metadata_only"][key]["records"], f"{key} drift")
-        check_recipe(self.root, cfg, self.folder, len(train), self.entry["seed"])
+        check_recipe(self.root, cfg, self.folder, len(train), self.entry["seed"], windows=self.windows)
         for student in (online, target):
             state = student.state_dict()
             require(all(torch.equal(state[k], p) for k, p in teacher.state_dict().items())
@@ -253,10 +284,18 @@ class Run:
             require(self.latest() <= self.progress, "An already recorded snapshot would be repeated")
             recovery.restore_models(official, saved, model, online, target, optimizer, scheduler)
         epoch = self.progress // len(train)
-        recovery.observe(train, self.folder / "train-workers", 50, epoch, saved and saved["train_workers"])
-        # Validation runs once before training, then every 50 epochs.
-        recovery.observe(val, self.folder / "val-workers", 1, 1 + epoch//50 if saved else 0,
-                         saved and saved["val_workers"])
+        if self.windows:
+            # With zero workers each epoch iterator draws from the main RNG.
+            # Do not replace the iterator's seed generator on continuation.
+            require(all(not loader.drop_last and loader.generator is None
+                        and getattr(loader.sampler, "generator", None) is None for loader in (train, val))
+                    and (saved is None or saved["train_workers"] == saved["val_workers"] == []),
+                    "Unexpected zero-worker continuation")
+        else:
+            recovery.observe(train, self.folder / "train-workers", 50, epoch, saved and saved["train_workers"])
+            # Validation runs once before training, then every 50 epochs.
+            recovery.observe(val, self.folder / "val-workers", 1, 1 + epoch//50 if saved else 0,
+                             saved and saved["val_workers"])
         if saved is None:
             self.guard(0)
             return None
@@ -285,7 +324,8 @@ class Run:
         pct = step * 100 // self.total
         record = {"step": step, "percentage": pct, "training_seed": self.entry["seed"],
                   "checkpoint": str(self.official.relative_to(self.out)), "sha256": self.official_sha,
-                  "observation": measure_occupancy(), "attempt": self.attempt,
+                  "observation": local_observation() if self.windows else measure_occupancy(),
+                  "attempt": self.attempt,
                   "elapsed_seconds": time.time() - self.entry["started"], "restore_count": self.restore_count,
                   "peak_allocated_bytes": torch.cuda.max_memory_allocated(),
                   "peak_reserved_bytes": torch.cuda.max_memory_reserved()}
@@ -301,7 +341,7 @@ class Run:
         require(snap["step"] == self.total // 10 and sha256(checkpoint) == snap["sha256"],
                 "10% checkpoint does not match")
         identity = {"training_seed": self.entry["seed"], "g0_sha256": self.entry["g0_sha256"],
-                    "gate_sha256": GATE_SHA256,
+                    "gate_sha256": self.entry["gate_sha256"],
                     "checkpoint_sha256": snap["sha256"], "step": snap["step"]}
         receipt, started = self.out / "g1.json", self.out / "g1_started.json"
         if not receipt.exists():
@@ -312,7 +352,7 @@ class Run:
             state = recovery.capture_rng(cuda=True)
             try:
                 torch.cuda.empty_cache()
-                scores = evaluate_g1(self.root, self.out, checkpoint, len(self.val.dataset))
+                scores = evaluate_g1(self.root, self.out, checkpoint, len(self.val.dataset), self.windows)
             finally:
                 gc.collect()
                 torch.cuda.empty_cache()
@@ -368,15 +408,24 @@ class Run:
         event(self.out, "completed", **record)
 
 
+def local_observation():
+    import k3_windows as win
+    return win.observe()
+
+
 def execute(args, entry, attempt):
     """Called only under the parent watchdog. No scheduler or slot negotiation here."""
     out = args.out
-    observation = measure_occupancy()
+    if args.windows_4070s:
+        import k3_windows as win
+        observation = win.recheck()
+    else:
+        observation = measure_occupancy()
+        exclusive_lease(observation)
     event(out, "occupancy", attempt=attempt, **observation)
-    exclusive_lease(observation)
     import torch
     require(torch.cuda.is_available() and torch.cuda.device_count() == 1, "Expected one visible CUDA device")
-    result, pre = verified_g0(args.g0)
+    result, pre = verified_g0(args.g0, windows=args.windows_4070s)
     require(sha256(args.g0 / "result.json") == entry["g0_sha256"], "G0 receipt changed")
     require(all(sha256(k) == v for k, v in g0.ASSETS.items()), "Input asset hash mismatch")
     for package, version in pre["versions"].items():
@@ -389,6 +438,8 @@ def execute(args, entry, attempt):
         cfg = g0.read_config(root)
         cfg.FOLDER = str(run.folder / "raw")
         cfg.VAL.SPLIT, cfg.SEED_VALUE = "val", args.seed
+        if args.windows_4070s:
+            win.configure(cfg)
         source = instrument(root)
         (run.folder / "instrumented.py").write_text(source, encoding="utf8")
         namespace = {"__name__": "k3_training", "__file__": str(root / "train_motionlcm.py"), "k3": run}
@@ -406,16 +457,27 @@ def execute(args, entry, attempt):
 
 
 def identity(args, result, pre):
-    return {"seed": args.seed, "g0_sha256": sha256(args.g0 / "result.json"),
-            "g1_clarification": G1_CLARIFICATION,
-            "gate_sha256": GATE_SHA256, "g1_step": result["train_steps"] // 10,
-            "val_records": pre["metadata_only"]["val"]["records"],
-            "g0_preflight_sha256": sha256(args.g0 / "preflight.json"),
-            "archive_sha256": sha256(args.archive), "upstream": g0.UPSTREAM,
-            "sources": {Path(p).name: sha256(p) for p in (__file__, recovery.__file__, g0.__file__)}}
+    ident = {
+        "seed": args.seed, "g0_sha256": sha256(args.g0 / "result.json"),
+        "g1_clarification": G1_CLARIFICATION,
+        "gate_sha256": GATE_SHA256, "g1_step": result["train_steps"] // 10,
+        "val_records": pre["metadata_only"]["val"]["records"],
+        "g0_preflight_sha256": sha256(args.g0 / "preflight.json"),
+        "archive_sha256": sha256(args.archive), "upstream": g0.UPSTREAM,
+        "sources": {Path(p).name: sha256(p) for p in (__file__, recovery.__file__, g0.__file__)},
+    }
+    if getattr(args, "windows_4070s", False):
+        import k3_windows as win
+        ident.update(windows_4070s=True, gate_sha256=win.GATE_SHA256, gate_commit=win.GATE,
+                     worker_overrides=win.WORKERS)
+        ident["sources"]["k3_windows.py"] = sha256(win.__file__)
+    return ident
 
 
 def boot_id():
+    if os.name == "nt":
+        import psutil
+        return f"windows-{int(psutil.boot_time())}"
     return Path("/proc/sys/kernel/random/boot_id").read_text().strip()
 
 
@@ -461,11 +523,18 @@ def already_failed_g1(out, ident):
 
 def supervise(args, lock_fd):
     out = args.out
-    exclusive_lease()
-    require(out.name == f"seed-{args.seed}", "Use seed-<n> for this K3 run")
-    ident = identity(args, *verified_g0(args.g0))
+    windows = getattr(args, "windows_4070s", False)
+    if windows:
+        require(sys.platform == "win32" and args.seed == 1234 and out.name == "seed1234-4070s"
+                and os.getenv("K3_WINDOWS_JOB"), "Missing Windows gate or lock")
+    else:
+        exclusive_lease()
+        require(out.name == f"seed-{args.seed}", "Use seed-<n> for this K3 run")
+    ident = identity(args, *verified_g0(args.g0, windows=windows))
     path = out / "run.json"
     if path.exists():
+        if windows:
+            require(args.resume, "Use --resume after checking the Windows continuation")
         entry = read(path)
         require(all(entry[k] == v for k, v in ident.items()) and
                 entry["deadline"] == entry["started"] + HOURS*3600, "Run identity or deadline changed")
@@ -496,13 +565,14 @@ def supervise(args, lock_fd):
     event(out, "attempt", number=attempt, pid=os.getpid(), seconds_remaining=remaining(entry))
     summary(out, entry, attempt, "running")
     # The parent controls wall time even during a stalled CUDA or loader call.
-    # The child also arms a native alarm in case the parent itself is preempted.
+    # Linux additionally arms a native alarm. Windows workers join a kill-on-close job.
     command = [sys.executable, "-X", "utf8", "-u", str(Path(__file__).resolve()), *sys.argv[1:]]
     env = dict(os.environ, K3_PARENT=str(os.getpid()), K3_ATTEMPT=str(attempt), K3_LOCK_FD=str(lock_fd))
     # Keep the scheduler's inherited lease descriptors and session, including
     # when the supervisor is interrupted before the training process exits.
-    os.set_inheritable(lock_fd, True)
-    child = subprocess.Popen(command, env=env, close_fds=False)
+    if not windows:
+        os.set_inheritable(lock_fd, True)
+    child = subprocess.Popen(command, env=env, close_fds=windows)
     def terminate(signum, frame):
         raise InterruptedError(f"Signal {signum}")
 
@@ -519,7 +589,7 @@ def supervise(args, lock_fd):
         child.wait()
         summary(out, entry, attempt, "interrupted", reason=str(exc))
         raise
-    if remaining(entry) <= 0 or rc == -signal.SIGALRM:
+    if remaining(entry) <= 0 or (not windows and rc == -signal.SIGALRM):
         summary(out, entry, attempt, "incomplete", reason="36-hour deadline")
         return 0
     if rc == 0 and (out / "early_stop.json").exists():
@@ -528,7 +598,8 @@ def supervise(args, lock_fd):
     if rc == 0 and (out / "completed.json").exists():
         summary(out, entry, attempt, "completed")
         return 0
-    summary(out, entry, attempt, "interrupted" if rc < 0 else "blocked", exit_code=rc)
+    can_recover = windows and (out / "continuation.json").is_file()
+    summary(out, entry, attempt, "interrupted" if rc < 0 or can_recover else "blocked", exit_code=rc)
     return 1
 
 
@@ -539,8 +610,25 @@ def main():
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--seed", type=int, required=True, choices=SEEDS)
     parser.add_argument("--resume", action="store_true", help="Require an existing recovery point")
+    parser.add_argument("--windows-4070s", action="store_true", help="Gate 7019c0e, local seed 1234 only")
     args = parser.parse_args()
-    require(sys.platform == "linux", "K3 full training is Linux-only")
+    if args.windows_4070s:
+        import k3_windows as win
+        args.out = args.out.resolve()
+        require(sys.platform == "win32" and args.seed == 1234 and args.out.name == "seed1234-4070s",
+                "Expected local seed 1234 on the 4070S")
+        if "K3_PARENT" in os.environ:
+            win.join()
+            entry = read(args.out / "run.json")
+            ident = identity(args, *verified_g0(args.g0, windows=True))
+            require(all(entry[k] == v for k, v in ident.items()) and remaining(entry) > 0,
+                    "Windows seed identity changed or budget exhausted")
+            execute(args, entry, int(os.environ["K3_ATTEMPT"]))
+            return 0
+        with win.lease():
+            args.out.mkdir(parents=True, exist_ok=True)
+            return supervise(args, None)
+    require(sys.platform == "linux", "K3 full training requires Linux or explicit --windows-4070s")
     exclusive_lease()
     import fcntl
     args.out = args.out.resolve()
