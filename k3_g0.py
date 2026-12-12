@@ -429,6 +429,16 @@ def supervised(out, archive, started):
     for action in ("_train", "_evaluate"):
         cmd = [sys.executable, "-X", "utf8", "-u", str(Path(__file__).resolve()), action,
                "--archive", str(archive), "--out", str(out)]
+        # The exclusive gpu_wait launcher owns the process group. Its GNU
+        # timeout covers imports, preflight and both children. Preserve the
+        # scheduler lock descriptors and never detach the allocated workload.
+        if os.name == "posix" and os.environ.get("K3_FENCED_G0") == "1":
+            require(os.environ.get("MOFENG_LEASE_PROTOCOL") == "1" and
+                    os.getpgrp() == os.getppid() and os.getsid(0) == os.getpgrp(),
+                    "Expected a dedicated gpu_wait / timeout session")
+            rc = subprocess.call(cmd, close_fds=False)
+            require(rc == 0, f"{action} failed with code {rc}")
+            continue
         child = subprocess.Popen(cmd, start_new_session=(os.name == "posix"))
         try:
             rc = child.wait(timeout=max(0, 3600 - (time.monotonic() - started)))
