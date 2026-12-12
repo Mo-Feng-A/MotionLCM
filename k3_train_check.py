@@ -192,42 +192,70 @@ def gate_checks(folder, archive):
         failure = {**common, "training_seed": first, "fid": 1., "r3": .9, "pass": False}
         write_json(out[first] / "g1.json", failure)
         another = dict(failure, training_seed=second, fid=.2, r3=.70)
-        path = out[second] / "g1.json"
-        write_json(path.with_suffix(".tmp"), another)
-        path.write_text('{"training_seed":', encoding="utf8")
-        require(not train.gate_stop_reason(args.out, ident), "Incomplete G1 counted")
-        for invalid in (dict(training_seed=first), dict(training_seed=9999), dict(g0_sha256="old"),
-                        dict(gate_sha256="other"), dict(fid=.3, r3=.8), dict(split="test"),
-                        dict(generation_seed=4321), dict(step=19201), dict(timesteps=[799]),
-                        dict(checkpoint_sha256=""), {"pass": True}, dict(fid=None)):
-            write_json(path, {**another, **invalid})
-            require(not train.gate_stop_reason(args.out, ident), f"Invalid receipt counted {invalid}")
-        running = train.Run(root, args.out, dict(ident, deadline=train.time.time()+60), 1, {}, {})
-        running.total = 192000
-        running.guard(1)
-        write_json(path, another)
-        for seed, job in out.items():
-            existing = running if seed == third else train.Run(
-                root, job, dict(ident, seed=seed, deadline=train.time.time()+60), 1, {}, {})
-            existing.total = 192000
-            existing.g1_passed = True
-            try:
-                existing.guard(20000)
-            except train.EarlyStop:
-                pass
-            else:
-                raise AssertionError(f"Global stop missed running seed {seed}")
+        write_json(out[second] / "g1.json", another)
+        require(train.valid_g1(failure, dict(ident, seed=first)) and
+                train.valid_g1(another, dict(ident, seed=second)), "Invalid failure fixture")
+
+        class LaunchBoundary(Exception):
+            pass
+
+        # Intercept the exact Popen boundary for queued jobs and for resumes.
+        # No subprocess or training runs in this test.
         with patch.dict(os.environ, {"MOFENG_LEASE_PROTOCOL": "1", "CUDA_VISIBLE_DEVICES": "GPU-synthetic"},
-                        clear=True), patch.object(train.subprocess, "Popen", side_effect=AssertionError("launched")), \
-             patch.object(train, "event"):
-            require(train.supervise(args, -1) == 0 and not (args.out / "run.json").exists()
-                    and train.read(args.out / "status.json")["status"] == "stopped", "New job started after G1 stop")
-            args.out, args.seed, args.resume = out[first], first, True
-            old = dict(ident, seed=first, started=1000, deadline=1000 + 48*3600)
-            write_json(args.out / "run.json", old)
-            write_json(args.out / "status.json", {"status": "interrupted", "attempt": 3})
-            require(train.supervise(args, -1) == 0 and train.read(args.out / "run.json") == old
-                    and train.read(args.out / "status.json")["attempt"] == 3, "Resume reset the job")
+                        clear=True), patch.object(train, "boot_id", return_value="synthetic"), \
+             patch.object(train.os, "set_inheritable"), patch.object(train.subprocess, "Popen",
+                        side_effect=LaunchBoundary) as launch, patch("builtins.print"):
+            def allowed_to_launch():
+                try:
+                    train.supervise(args, -1)
+                except LaunchBoundary:
+                    return
+                raise AssertionError("Other seeds' G1 failures skipped this job")
+
+            allowed_to_launch()
+            entry = train.read(args.out / "run.json")
+            require(train.read(args.out / "status.json")["status"] == "running", "Queued job was stopped")
+            running = train.Run(root, args.out, entry, 1, result, pre)
+            running.total = result["train_steps"]
+            running.guard(1000)
+            checkpoint = args.out / "test-fixture.ckpt"
+            checkpoint.write_bytes(b"synthetic")
+            write_json(args.out / "snapshot-010.json", {"step": 19200, "sha256": sha256(checkpoint),
+                                                         "checkpoint": checkpoint.name})
+            healthy = {**common, "training_seed": third, "checkpoint_sha256": sha256(checkpoint),
+                       "fid": .9, "r3": .8, "pass": True}
+            write_json(args.out / "g1.json", healthy)
+            running.health_check(allow_run=False)
+            running.guard(19200)
+            running.guard(191999)
+            require(not (args.out / "early_stop.json").exists(), "Healthy run was stopped")
+            # The continuation file is only checked for presence at the launch
+            # boundary. Its integrity is separately tested in optimizer_resume().
+            write_json(args.out / "continuation.json", {"fixture": True})
+            args.resume = True
+            allowed_to_launch()
+            require(train.read(args.out / "run.json") == entry and launch.call_count == 2,
+                    "Healthy resume reset the run or was skipped")
+
+            for failed in (first, second):
+                args.out, args.seed = out[failed], failed
+                previous = dict(ident, seed=failed, started=1000, deadline=1000 + 48*3600)
+                write_json(args.out / "run.json", previous)
+                write_json(args.out / "status.json", {"status": "interrupted", "attempt": 3})
+                for args.resume in (True, False):
+                    require(train.supervise(args, -1) == 0, "Failed seed was not marked stopped")
+                    status = train.read(args.out / "status.json")
+                    require(status["status"] == "stopped" and status["attempt"] == 3
+                            and train.read(args.out / "run.json") == previous and launch.call_count == 2,
+                            "Failed seed restarted or its deadline changed")
+            require(train.read(out[third] / "status.json")["status"] == "running",
+                    "Another seed changed this seed's status")
+
+        for invalid in (dict(training_seed=first), dict(training_seed=9999), dict(g0_sha256="old"),
+                        dict(gate_sha256="other"), dict(fid=1.), dict(split="test"),
+                        dict(generation_seed=4321), dict(step=19201), dict(timesteps=[799]),
+                        dict(checkpoint_sha256=""), {"pass": False}, dict(fid=None)):
+            require(not train.valid_g1({**healthy, **invalid}, ident), f"Invalid receipt accepted {invalid}")
 
 
 def main():
@@ -277,7 +305,9 @@ def main():
                   "recipe_seeds": list(train.SEEDS), "upstream_update_body_unchanged": True,
                   "strict_g1_boundaries": True, "synthetic_g1_single_eval_and_rng_isolation": True,
                   "all_failure_pairs": list(combinations(train.SEEDS, 2)),
-                  "global_stop_running_new_resume": True, "invalid_receipts_ignored": True,
+                  "g1_clarification": train.G1_CLARIFICATION,
+                  "other_two_failures_allow_queued_running_and_resumed_seed": True,
+                  "failed_seed_blocks_fresh_and_resume": True, "invalid_local_receipts_rejected": True,
                   "exclusive_lease_checked": True, "reject_changed_g0_harness": True,
                   "gate_sha256": train.GATE_SHA256,
                   "synthetic_adamw_ema_lr_next_step_equal": True,

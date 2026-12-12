@@ -33,6 +33,8 @@ SEEDS = (1234, 4321, 2026)
 # SHA-256 over the Git blob, not a Windows CRLF checkout:
 # git show 6d37945:pilots/k3-redistill/GATE.md | sha256sum
 GATE_SHA256 = "c54efdce74667ae409e5744d3f457f93537ce0fe284a51fdf7538521bb385851"
+# EXPERIMENT_TRACKER.md, WIN-X4K3-1524 §3. Only a seed's own G1 can stop it.
+G1_CLARIFICATION = "231885dc84c866cf652508143de5639c4fd8ae48"
 
 
 def read(path):
@@ -187,36 +189,22 @@ class EarlyStop(Exception):
     pass
 
 
-def valid_failure(record, seed, entry):
-    """Only completed val-4 failures for the current gate and the same G0 count."""
+def valid_g1(record, entry):
+    """Validate this seed's own completed G1 decision before launch or recovery."""
     if not isinstance(record, dict):
         return False
-    expected = {"training_seed": seed, "g0_sha256": entry["g0_sha256"], "gate_sha256": entry["gate_sha256"],
+    expected = {"training_seed": entry["seed"], "g0_sha256": entry["g0_sha256"], "gate_sha256": entry["gate_sha256"],
                 "generation_seed": 1234, "split": "val", "step": entry["g1_step"],
                 "records": entry["val_records"], "timesteps": [699, 399, 299, 299], "guidance": 13.5}
-    if any(record.get(k) != value for k, value in expected.items()) or record.get("pass") is not False:
+    if any(record.get(k) != value for k, value in expected.items()):
         return False
     fid, r3 = record.get("fid"), record.get("r3")
     digest = record.get("checkpoint_sha256")
     return (type(fid) in (int, float) and type(r3) in (int, float)
             and math.isfinite(fid) and math.isfinite(r3) and 0 <= r3 <= 1
             and isinstance(digest, str) and len(digest) == 64
-            and all(c in "0123456789abcdef" for c in digest) and not healthy(fid, r3))
-
-
-def gate_stop_reason(out, entry):
-    failed = []
-    for seed in SEEDS:
-        # g0.write_json publishes each finished g1.json via an atomic replacement.
-        # Do not infer outcomes from started markers, temporary files or logs.
-        path = out.parent / f"seed-{seed}" / "g1.json"
-        try:
-            receipt = read(path)
-        except (FileNotFoundError, UnicodeDecodeError, json.JSONDecodeError):
-            continue
-        if valid_failure(receipt, seed, entry):
-            failed.append(seed)
-    return f"K3 stopped after G1 failures for distinct seeds {failed}" if len(failed) >= 2 else None
+            and all(c in "0123456789abcdef" for c in digest)
+            and record.get("pass") is healthy(fid, r3))
 
 
 class Run:
@@ -229,15 +217,9 @@ class Run:
         self.restore_count = 0
         self.g1_passed = False
 
-    def check_gate(self):
-        reason = gate_stop_reason(self.out, self.entry)
-        if reason:
-            raise EarlyStop(reason)
-
     def guard(self, step):
         if time.time() >= self.entry["deadline"]:
             raise TimeoutError("48-hour run budget elapsed")
-        self.check_gate()
         require(step < self.total // 10 or self.g1_passed, "G1 has not passed")
 
     def prepare(self, cfg, dataset, train, val, model, online, target, teacher, optimizer, scheduler):
@@ -314,7 +296,6 @@ class Run:
 
     def health_check(self, allow_run):
         import torch
-        self.check_gate()
         snap = read(self.out / "snapshot-010.json")
         checkpoint = self.out / snap["checkpoint"]
         require(snap["step"] == self.total // 10 and sha256(checkpoint) == snap["sha256"],
@@ -345,9 +326,8 @@ class Run:
             write_json(receipt, verdict)
             event(self.out, "g1", **verdict)
         result = read(receipt)
-        require(all(result[k] == v for k, v in identity.items()) and result["split"] == "val"
-                and result["generation_seed"] == 1234
-                and result["pass"] == healthy(result["fid"], result["r3"]), "G1 receipt mismatch")
+        require(valid_g1(result, self.entry) and result["checkpoint_sha256"] == snap["sha256"],
+                "G1 receipt mismatch")
         if not result["pass"]:
             raise EarlyStop(f"G1 failed at 10%: FID={result['fid']}, R@3={result['r3']}")
         self.g1_passed = True
@@ -379,7 +359,6 @@ class Run:
             self.health_check(allow_run=True)
 
     def completed(self, step, last_path):
-        self.check_gate()
         require(step == self.total and self.g1_passed and len(list(self.out.glob("snapshot-*.json"))) == 10,
                 "Missing K3 completion evidence")
         require(time.time() < self.entry["deadline"], "48-hour budget elapsed")
@@ -416,7 +395,6 @@ def execute(args, entry, attempt):
         exec(compile(source, namespace["__file__"], "exec"), namespace)
         namespace["parse_args"] = lambda: cfg
         try:
-            run.check_gate()
             namespace["main"]()
             require((out / "completed.json").exists(), "Unexpected upstream return")
         except EarlyStop as exc:
@@ -429,6 +407,7 @@ def execute(args, entry, attempt):
 
 def identity(args, result, pre):
     return {"seed": args.seed, "g0_sha256": sha256(args.g0 / "result.json"),
+            "g1_clarification": G1_CLARIFICATION,
             "gate_sha256": GATE_SHA256, "g1_step": result["train_steps"] // 10,
             "val_records": pre["metadata_only"]["val"]["records"],
             "g0_preflight_sha256": sha256(args.g0 / "preflight.json"),
@@ -436,9 +415,13 @@ def identity(args, result, pre):
             "sources": {Path(p).name: sha256(p) for p in (__file__, recovery.__file__, g0.__file__)}}
 
 
+def boot_id():
+    return Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+
+
 def remaining(entry):
     wall = entry["deadline"] - time.time()
-    if entry["boot"] == Path("/proc/sys/kernel/random/boot_id").read_text().strip():
+    if entry["boot"] == boot_id():
         wall = min(wall, entry["monotonic_deadline"] - time.monotonic())
     return max(0.0, wall)
 
@@ -454,10 +437,17 @@ def summary(out, entry, attempt, status, **extra):
     event(out, "status", **row)
 
 
-def prelaunch_stop(out, ident):
-    reason = gate_stop_reason(out, ident)
-    if not reason:
+def already_failed_g1(out, ident):
+    # A preemption may have occurred just after publishing this G1 receipt.
+    # Do not launch a worker to repeat an already failed run.
+    receipt = out / "g1.json"
+    if not receipt.exists():
         return False
+    result = read(receipt)
+    require(valid_g1(result, ident), "Invalid local G1 receipt")
+    if result["pass"]:
+        return False
+    reason = f"G1 failed at 10%: FID={result['fid']}, R@3={result['r3']}"
     previous = read(out / "status.json") if (out / "status.json").exists() else {}
     if previous.get("status") not in ("completed", "stopped", "incomplete", "blocked"):
         # Keep any original run.json, recovery state, deadline and attempt counter.
@@ -472,21 +462,21 @@ def prelaunch_stop(out, ident):
 def supervise(args, lock_fd):
     out = args.out
     exclusive_lease()
-    require(out.name == f"seed-{args.seed}", "Use a sibling seed-<n> directory for each K3 run")
+    require(out.name == f"seed-{args.seed}", "Use seed-<n> for this K3 run")
     ident = identity(args, *verified_g0(args.g0))
     path = out / "run.json"
     if path.exists():
         entry = read(path)
         require(all(entry[k] == v for k, v in ident.items()) and
                 entry["deadline"] == entry["started"] + HOURS*3600, "Run identity or deadline changed")
-    if prelaunch_stop(out, ident):
+    if already_failed_g1(out, ident):
         return 0
     if not path.exists():
         require(not args.resume and not any(p.name != ".lock" for p in out.iterdir()),
                 "Fresh job requires an empty directory")
         entry = dict(ident, started=STARTED, deadline=STARTED + HOURS*3600,
                      monotonic_deadline=STARTED_MONO + HOURS*3600,
-                     boot=Path("/proc/sys/kernel/random/boot_id").read_text().strip())
+                     boot=boot_id())
         write_json(path, entry)
         attempt = 1
     else:
@@ -511,8 +501,6 @@ def supervise(args, lock_fd):
     env = dict(os.environ, K3_PARENT=str(os.getpid()), K3_ATTEMPT=str(attempt), K3_LOCK_FD=str(lock_fd))
     # Keep the scheduler's inherited lease descriptors and session, including
     # when the supervisor is interrupted before the training process exits.
-    if prelaunch_stop(out, ident):
-        return 0
     os.set_inheritable(lock_fd, True)
     child = subprocess.Popen(command, env=env, close_fds=False)
     def terminate(signum, frame):
