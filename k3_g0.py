@@ -23,6 +23,7 @@ import zipfile
 from omegaconf import OmegaConf
 
 
+MAX_TRAIN_HOURS = 36  # research gate 6ecfee6, tightened before GPU admission
 UPSTREAM = "81c06368c17b056713deef2e9f6483f3172eea42"
 TREE_HASH = "752f567f30479d20a0c0f9115ebb73537802e66807f1b74c6dd91a177c95689e"
 PROBE_STEPS = 300
@@ -195,7 +196,7 @@ def preflight(root, out, archive_hash, cfg):
         "python": platform.python_version(), "versions": versions, "assets_sha256": hashes,
         "config_differences": changed, "metadata_only": data,
         "expected_steps_per_epoch": steps, "expected_steps_total": steps * cfg.TRAIN.max_train_epochs,
-        "max_s_per_step_excluding_overhead": 48 * 3600 / (steps * cfg.TRAIN.max_train_epochs),
+        "max_s_per_step_excluding_overhead": MAX_TRAIN_HOURS * 3600 / (steps * cfg.TRAIN.max_train_epochs),
         "memory_bytes": mem, "windows_spawn_lower_bound_bytes": spawn_lower,
         "spawn_arithmetic": "train whole motions x (8 + 1) + val whole motions x (12 + 1). "
                             "Excludes segments, captions, Python, weights and transient serialization.",
@@ -454,8 +455,9 @@ def supervised(out, archive, started):
     result["step0_val4"] = json.loads((out / "step0_val4.json").read_text(encoding="utf8"))
     result["wall_seconds"] = time.monotonic() - started
     result["upstream"] = UPSTREAM
+    result["max_train_hours"] = MAX_TRAIN_HOURS
     result["config_differences"] = ["FOLDER", "VAL.SPLIT"]
-    result["verdict"] = "PASS" if (result["wall_seconds"] <= 3600 and result["estimated_total_h"] <= 48
+    result["verdict"] = "PASS" if (result["wall_seconds"] <= 3600 and result["estimated_total_h"] <= MAX_TRAIN_HOURS
                                     and result["finite_loss"]) else "BLOCKERS"
     write_json(out / "result.json", result)
     print(json.dumps(result), flush=True)

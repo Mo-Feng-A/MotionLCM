@@ -28,11 +28,11 @@ import k3_train_state as recovery
 from k3_g0 import require, sha256, write_json
 
 
-HOURS = 48
+HOURS = g0.MAX_TRAIN_HOURS
 SEEDS = (1234, 4321, 2026)
 # SHA-256 over the Git blob, not a Windows CRLF checkout:
-# git show 6d37945:pilots/k3-redistill/GATE.md | sha256sum
-GATE_SHA256 = "c54efdce74667ae409e5744d3f457f93537ce0fe284a51fdf7538521bb385851"
+# git show 6ecfee6:pilots/k3-redistill/GATE.md | sha256sum
+GATE_SHA256 = "36f38e319a7e7cb969197a1597851b54ce93001882fd420f9046ee25126ce736"
 # EXPERIMENT_TRACKER.md, WIN-X4K3-1524 §3. Only a seed's own G1 can stop it.
 G1_CLARIFICATION = "231885dc84c866cf652508143de5639c4fd8ae48"
 
@@ -90,7 +90,7 @@ def verified_g0(folder):
     require(pre["harness_sha256"] == sha256(g0.__file__), "K3 G0 harness hash mismatch")
     require(r["upstream"] == g0.UPSTREAM and pre["source_tree_sha256"] == g0.TREE_HASH
             and r["verdict"] == "PASS" and r["probe_steps"] == 300 and r["finite_loss"] is True
-            and r["wall_seconds"] <= 3600 and r["estimated_total_h"] <= HOURS
+            and r["max_train_hours"] == HOURS == 36 and r["wall_seconds"] <= 3600 and r["estimated_total_h"] <= HOURS
             and r["config_differences"] == ["FOLDER", "VAL.SPLIT"]
             and r["step0_val4"]["split"] == "val" and r["step0_val4"]["steps"] == 4
             and pre["assets_sha256"] == g0.ASSETS, "K3 G0 has not passed")
@@ -219,7 +219,7 @@ class Run:
 
     def guard(self, step):
         if time.time() >= self.entry["deadline"]:
-            raise TimeoutError("48-hour run budget elapsed")
+            raise TimeoutError("36-hour run budget elapsed")
         require(step < self.total // 10 or self.g1_passed, "G1 has not passed")
 
     def prepare(self, cfg, dataset, train, val, model, online, target, teacher, optimizer, scheduler):
@@ -361,7 +361,7 @@ class Run:
     def completed(self, step, last_path):
         require(step == self.total and self.g1_passed and len(list(self.out.glob("snapshot-*.json"))) == 10,
                 "Missing K3 completion evidence")
-        require(time.time() < self.entry["deadline"], "48-hour budget elapsed")
+        require(time.time() < self.entry["deadline"], "36-hour budget elapsed")
         record = {"steps": step, "at": time.time(), "last": str(Path(last_path).relative_to(self.out)),
                   "checksum": sha256(last_path), "restore_count": self.restore_count}
         write_json(self.out / "completed.json", record)
@@ -491,7 +491,7 @@ def supervise(args, lock_fd):
             require(not (out / "g1_started.json").exists() or (out / "g1.json").exists(),
                     "An incomplete G1 evaluation cannot be repeated")
     if remaining(entry) <= 0:
-        summary(out, entry, attempt, "incomplete", reason="48-hour deadline")
+        summary(out, entry, attempt, "incomplete", reason="36-hour deadline")
         return 0
     event(out, "attempt", number=attempt, pid=os.getpid(), seconds_remaining=remaining(entry))
     summary(out, entry, attempt, "running")
@@ -512,7 +512,7 @@ def supervise(args, lock_fd):
     except subprocess.TimeoutExpired:
         child.kill()
         child.wait()
-        summary(out, entry, attempt, "incomplete", reason="48-hour deadline")
+        summary(out, entry, attempt, "incomplete", reason="36-hour deadline")
         return 0
     except BaseException as exc:
         child.kill()
@@ -520,7 +520,7 @@ def supervise(args, lock_fd):
         summary(out, entry, attempt, "interrupted", reason=str(exc))
         raise
     if remaining(entry) <= 0 or rc == -signal.SIGALRM:
-        summary(out, entry, attempt, "incomplete", reason="48-hour deadline")
+        summary(out, entry, attempt, "incomplete", reason="36-hour deadline")
         return 0
     if rc == 0 and (out / "early_stop.json").exists():
         summary(out, entry, attempt, "stopped", reason=read(out / "early_stop.json")["reason"])

@@ -169,7 +169,7 @@ def gate_checks(folder, archive):
     g0 = folder / "synthetic-g0"
     g0.mkdir()
     result = {"verdict": "PASS", "upstream": train.g0.UPSTREAM, "probe_steps": 300, "finite_loss": True,
-              "wall_seconds": 100, "estimated_total_h": 40, "config_differences": ["FOLDER", "VAL.SPLIT"],
+              "wall_seconds": 100, "estimated_total_h": 36, "max_train_hours": 36, "config_differences": ["FOLDER", "VAL.SPLIT"],
               "step0_val4": {"steps": 4, "split": "val"}, "train_steps": 192000}
     pre = {"source_tree_sha256": train.g0.TREE_HASH, "assets_sha256": train.g0.ASSETS,
            "metadata_only": {"val": {"records": 1530}}, "harness_sha256": sha256(train.g0.__file__)}
@@ -178,6 +178,11 @@ def gate_checks(folder, archive):
     must_reject(train.verified_g0, g0)
     write_json(g0 / "preflight.json", pre)
     train.verified_g0(g0)
+    require(train.HOURS == train.g0.MAX_TRAIN_HOURS == 36, "36-hour cap mismatch")
+    for change in (dict(estimated_total_h=36.000001), dict(max_train_hours=48)):
+        write_json(g0 / "result.json", dict(result, **change))
+        must_reject(train.verified_g0, g0)
+    write_json(g0 / "result.json", result)
     for first, second in combinations(train.SEEDS, 2):
         root = folder / f"cohort-{first}-{second}"
         out = {seed: root / f"seed-{seed}" for seed in train.SEEDS}
@@ -239,7 +244,7 @@ def gate_checks(folder, archive):
 
             for failed in (first, second):
                 args.out, args.seed = out[failed], failed
-                previous = dict(ident, seed=failed, started=1000, deadline=1000 + 48*3600)
+                previous = dict(ident, seed=failed, started=1000, deadline=1000 + 36*3600)
                 write_json(args.out / "run.json", previous)
                 write_json(args.out / "status.json", {"status": "interrupted", "attempt": 3})
                 for args.resume in (True, False):
@@ -309,7 +314,7 @@ def main():
                   "other_two_failures_allow_queued_running_and_resumed_seed": True,
                   "failed_seed_blocks_fresh_and_resume": True, "invalid_local_receipts_rejected": True,
                   "exclusive_lease_checked": True, "reject_changed_g0_harness": True,
-                  "gate_sha256": train.GATE_SHA256,
+                  "gate_sha256": train.GATE_SHA256, "max_train_hours": 36, "reject_over_36_hours": True,
                   "synthetic_adamw_ema_lr_next_step_equal": True,
                   "reject_altered_checkpoint": True, "persistent_workers": 2, "synthetic_batch_sizes": [3,3,3,3,1],
                   "synthetic_ordered_and_shuffled_continuation_equal": True}
